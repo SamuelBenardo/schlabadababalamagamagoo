@@ -2,28 +2,85 @@ import { useEffect, useRef } from 'react'
 import './App.css'
 
 const PLAYER_RADIUS = 18
-const PLAYER_SPEED = 220 // pixels per second
+const MAX_SPEED = 560 // twice previous top speed
+const ACCEL = 3200 // faster acceleration
+const DECEL = 2200 // slightly slower deceleration
+const VELOCITY_EPS = 1
+const DASH_DISTANCE = 220
+const DASH_SPEED = 1800
+const MAX_FRAME_DT = 1 / 120 // cap delta for snappier response
 
 class Player {
-  constructor({ name, color, controls, start }) {
+  constructor({ name, color, controls, start, dashKey }) {
     this.name = name
     this.color = color
     this.controls = controls
+    this.dashKey = dashKey
     this.position = { ...start }
     this.velocity = { x: 0, y: 0 }
+    this.dashRemaining = 0
+    this.dashDir = { x: 0, y: 0 }
   }
 
-  handleInput(keys) {
+  getInputVector(keys) {
     const { up, down, left, right } = this.controls
-    const vy = (keys.has(up) ? -1 : 0) + (keys.has(down) ? 1 : 0)
-    const vx = (keys.has(left) ? -1 : 0) + (keys.has(right) ? 1 : 0)
-    const length = Math.hypot(vx, vy) || 1
-    this.velocity.x = (vx / length) * PLAYER_SPEED
-    this.velocity.y = (vy / length) * PLAYER_SPEED
+    const y = (keys.has(up) ? -1 : 0) + (keys.has(down) ? 1 : 0)
+    const x = (keys.has(left) ? -1 : 0) + (keys.has(right) ? 1 : 0)
+    return { x, y }
+  }
+
+  attemptDash(keys) {
+    const input = this.getInputVector(keys)
+    let dirX = input.x
+    let dirY = input.y
+    const hasInput = dirX !== 0 || dirY !== 0
+    if (!hasInput) {
+      dirX = this.velocity.x
+      dirY = this.velocity.y
+    }
+    const len = Math.hypot(dirX, dirY)
+    if (!len) return
+    this.dashDir = { x: dirX / len, y: dirY / len }
+    this.dashRemaining = DASH_DISTANCE
   }
 
   update(dt, bounds, keys) {
-    this.handleInput(keys)
+    if (this.dashRemaining > 0) {
+      const step = Math.min(this.dashRemaining, DASH_SPEED * dt)
+      this.position.x += this.dashDir.x * step
+      this.position.y += this.dashDir.y * step
+      this.dashRemaining -= step
+      this.position.x = Math.max(PLAYER_RADIUS, Math.min(bounds.width - PLAYER_RADIUS, this.position.x))
+      this.position.y = Math.max(PLAYER_RADIUS, Math.min(bounds.height - PLAYER_RADIUS, this.position.y))
+      return
+    }
+
+    const input = this.getInputVector(keys)
+    const hasInput = input.x !== 0 || input.y !== 0
+
+    const approach = (current, target, maxDelta) => {
+      if (current < target) return Math.min(current + maxDelta, target)
+      if (current > target) return Math.max(current - maxDelta, target)
+      return current
+    }
+
+    if (hasInput) {
+      const len = Math.hypot(input.x, input.y) || 1
+      const dirX = input.x / len
+      const dirY = input.y / len
+      const targetX = dirX * MAX_SPEED
+      const targetY = dirY * MAX_SPEED
+      const delta = ACCEL * dt
+      this.velocity.x = approach(this.velocity.x, targetX, delta)
+      this.velocity.y = approach(this.velocity.y, targetY, delta)
+    } else {
+      const delta = DECEL * dt
+      this.velocity.x = approach(this.velocity.x, 0, delta)
+      this.velocity.y = approach(this.velocity.y, 0, delta)
+      if (Math.abs(this.velocity.x) < VELOCITY_EPS) this.velocity.x = 0
+      if (Math.abs(this.velocity.y) < VELOCITY_EPS) this.velocity.y = 0
+    }
+
     this.position.x += this.velocity.x * dt
     this.position.y += this.velocity.y * dt
     this.position.x = Math.max(PLAYER_RADIUS, Math.min(bounds.width - PLAYER_RADIUS, this.position.x))
@@ -31,19 +88,10 @@ class Player {
   }
 
   draw(ctx) {
-    ctx.save()
     ctx.beginPath()
     ctx.fillStyle = this.color
-    ctx.shadowColor = this.color
-    ctx.shadowBlur = 16
     ctx.arc(this.position.x, this.position.y, PLAYER_RADIUS, 0, Math.PI * 2)
     ctx.fill()
-    ctx.shadowBlur = 0
-    ctx.fillStyle = '#0d1117'
-    ctx.font = '12px Inter, system-ui, sans-serif'
-    ctx.textAlign = 'center'
-    ctx.fillText(this.name, this.position.x, this.position.y - PLAYER_RADIUS - 8)
-    ctx.restore()
   }
 }
 
@@ -53,8 +101,7 @@ class GameWorld {
     this.ctx = canvas.getContext('2d')
     this.players = []
     this.keys = new Set()
-    this.lastTime = performance.now()
-    this.background = null
+    this.lastTime = null
   }
 
   addPlayer(config) {
@@ -62,57 +109,58 @@ class GameWorld {
   }
 
   setSize(width, height) {
-    this.canvas.width = width
-    this.canvas.height = height
-    this.background = null
+    const dpr = window.devicePixelRatio || 1
+    this.canvas.width = width * dpr
+    this.canvas.height = height * dpr
+    this.ctx.scale(dpr, dpr)
   }
 
   handleKey(key, isDown) {
     const normalized = key.toLowerCase()
-    const handled = ['w', 'a', 's', 'd', 'arrowup', 'arrowdown', 'arrowleft', 'arrowright'].includes(normalized)
-    if (!handled) return false
-    if (isDown) {
-      this.keys.add(normalized)
-    } else {
-      this.keys.delete(normalized)
+    const movementKeys = ['w', 'a', 's', 'd', 'p', 'l', ';', "'"]
+    const dashKeys = new Set(this.players.map(p => p.dashKey))
+    let handled = false
+
+    if (movementKeys.includes(normalized)) {
+      if (isDown) {
+        this.keys.add(normalized)
+      } else {
+        this.keys.delete(normalized)
+      }
+      handled = true
     }
-    return true
+
+    if (isDown && dashKeys.has(normalized)) {
+      this.players.forEach(p => {
+        if (p.dashKey === normalized) {
+          p.attemptDash(this.keys)
+        }
+      })
+      handled = true
+    }
+
+    return handled
   }
 
   drawBackground() {
-    const { width, height } = this.canvas
-    const ctx = this.ctx
-    if (!this.background) {
-      const gradient = ctx.createLinearGradient(0, 0, width, height)
-      gradient.addColorStop(0, '#0c1524')
-      gradient.addColorStop(1, '#0b1b2e')
-      this.background = gradient
-    }
-    ctx.fillStyle = this.background
-    ctx.fillRect(0, 0, width, height)
-    ctx.strokeStyle = 'rgba(255,255,255,0.05)'
-    ctx.lineWidth = 1
-    const grid = 40
-    for (let x = grid; x < width; x += grid) {
-      ctx.beginPath()
-      ctx.moveTo(x, 0)
-      ctx.lineTo(x, height)
-      ctx.stroke()
-    }
-    for (let y = grid; y < height; y += grid) {
-      ctx.beginPath()
-      ctx.moveTo(0, y)
-      ctx.lineTo(width, y)
-      ctx.stroke()
-    }
+    const width = this.canvas.clientWidth
+    const height = this.canvas.clientHeight
+    this.ctx.fillStyle = '#ffffff'
+    this.ctx.fillRect(0, 0, width, height)
   }
 
   updateAndRender(timestamp) {
-    const dt = Math.min((timestamp - this.lastTime) / 1000, 0.04)
-    this.lastTime = timestamp
+    let dt = 0
+    if (this.lastTime == null) {
+      this.lastTime = timestamp
+    } else {
+      dt = (timestamp - this.lastTime) / 1000
+      if (dt > MAX_FRAME_DT) dt = MAX_FRAME_DT
+      this.lastTime = timestamp
+    }
 
     this.drawBackground()
-    const bounds = { width: this.canvas.width, height: this.canvas.height }
+    const bounds = { width: this.canvas.clientWidth, height: this.canvas.clientHeight }
     this.players.forEach(player => player.update(dt, bounds, this.keys))
     this.players.forEach(player => player.draw(this.ctx))
   }
@@ -129,10 +177,12 @@ function App() {
     const world = new GameWorld(canvas)
 
     const resize = () => {
-      const parent = canvas.parentElement
-      const width = Math.min(parent?.clientWidth || 960, 960)
-      const height = Math.round(width * 0.6)
+      const width = window.innerWidth
+      const height = window.innerHeight
+      world.ctx.setTransform(1, 0, 0, 1, 0, 0)
       world.setSize(width, height)
+      canvas.style.width = `${width}px`
+      canvas.style.height = `${height}px`
     }
 
     resize()
@@ -142,13 +192,15 @@ function App() {
       name: 'Player 1',
       color: '#3b82f6',
       controls: { up: 'w', down: 's', left: 'a', right: 'd' },
-      start: { x: canvas.width * 0.3, y: canvas.height * 0.5 },
+      dashKey: 'c',
+      start: { x: canvas.clientWidth * 0.3, y: canvas.clientHeight * 0.5 },
     })
     world.addPlayer({
       name: 'Player 2',
       color: '#22c55e',
-      controls: { up: 'arrowup', down: 'arrowdown', left: 'arrowleft', right: 'arrowright' },
-      start: { x: canvas.width * 0.7, y: canvas.height * 0.5 },
+      controls: { up: 'p', down: ';', left: 'l', right: "'" },
+      dashKey: ',',
+      start: { x: canvas.clientWidth * 0.7, y: canvas.clientHeight * 0.5 },
     })
 
     const handleKeyDown = (event) => {
@@ -180,54 +232,7 @@ function App() {
   }, [])
 
   return (
-    <div className="page">
-      <header className="hero">
-        <div>
-          <p className="eyebrow">Sandbox build</p>
-          <h1>Two Player Circles</h1>
-          <p className="lede">
-            Player 1 is the blue circle (WASD). Player 2 is the green circle (arrow keys).
-            Move around and feel how the controls handle before adding rules or enemies.
-          </p>
-        </div>
-        <div className="badge">v0.1 mechanics</div>
-      </header>
-
-      <div className="canvas-panel">
-        <div className="canvas-header">
-          <div>
-            <div className="label">Arena</div>
-            <div className="muted">Free movement. Stay within the grid.</div>
-          </div>
-          <div className="controls">
-            <span className="pill pill-blue">P1 • WASD</span>
-            <span className="pill pill-green">P2 • Arrows</span>
-          </div>
-        </div>
-        <div className="canvas-wrap">
-          <canvas ref={canvasRef} />
-        </div>
-      </div>
-
-      <section className="notes">
-        <div className="note">
-          <h3>What is here?</h3>
-          <p>Simple movement on a grid, tuned to feel snappy. Collision with walls is clamped so nobody leaves the arena.</p>
-        </div>
-        <div className="note">
-          <h3>What is next?</h3>
-          <p>Add enemy and hazard classes that reuse the same loop, then layer rules/objectives on top.</p>
-        </div>
-        <div className="note">
-          <h3>Quick ideas</h3>
-          <ul>
-            <li>Dash or sprint per player</li>
-            <li>Basic AI chasers or roaming hazards</li>
-            <li>Pickups that modify speed/size</li>
-          </ul>
-        </div>
-      </section>
-    </div>
+    <canvas ref={canvasRef} className="game-canvas" />
   )
 }
 
